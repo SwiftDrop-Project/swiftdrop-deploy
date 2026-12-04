@@ -1,0 +1,46 @@
+{
+	email {$CADDY_EMAIL:admin@swiftdrop.lk}
+}
+
+{$SITE_ADDRESS} {
+	encode zstd gzip
+
+	header {
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "SAMEORIGIN"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Strict-Transport-Security "max-age=31536000"
+		-Server
+	}
+
+	# REST API, file uploads/downloads, and STOMP WebSocket upgrades (/api/v1/ws, /api/v1/ws/public)
+	@backend_api path /api/v1 /api/v1/*
+	handle @backend_api {
+		request_body {
+			max_size 10MB
+		}
+		reverse_proxy backend:8080
+	}
+
+	# Google OAuth2 initiation and callback (/login itself stays on the Next.js frontend)
+	@backend_oauth path /oauth2/* /login/oauth2/*
+	handle @backend_oauth {
+		reverse_proxy backend:8080
+	}
+
+	# Minimal liveness/readiness health endpoint (details are disabled in Spring Boot)
+	@backend_health path /actuator/health
+	handle @backend_health {
+		reverse_proxy backend:8080
+	}
+
+	# All frontend pages and Next.js static assets
+	handle {
+		reverse_proxy frontend:3000
+	}
+
+	log {
+		output stdout
+		format json
+	}
+}

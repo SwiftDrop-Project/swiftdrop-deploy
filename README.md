@@ -706,7 +706,13 @@ These are planned and not built yet. Their menu items show a "coming soon" scree
 |---|---|
 | `docker-compose.yml` | The default (shared) setup: RabbitMQ, backend and frontend, using Neon and Gmail |
 | `docker-compose.local-db.yml` | Optional override: adds PostgreSQL, Mailpit and Adminer and points the backend at them |
-| `.env.example` | Every variable Docker Compose needs, with safe example values |
+| `docker-compose.prod.yml` | Production AWS EC2 stack: PostgreSQL 17, RabbitMQ 4, backend, frontend, and Caddy 2 HTTPS reverse proxy |
+| `Caddyfile` | Same-origin HTTPS reverse-proxy routing for production |
+| `.env.example` | Development variables for Docker Compose, with safe example values |
+| `.env.production.example` | Production environment template (placeholders only) |
+| `scripts/validate-prod-env.sh` | Preflight validator for `.env.production` (rejects missing or weak production values) |
+| `docs/AWS_DEPLOYMENT.md` | Step-by-step AWS EC2 production deployment guide |
+| `docs/DATABASE_MIGRATION.md` | Safe Neon-to-Docker PostgreSQL migration runbook |
 | `docs/design/` | Design references for the UI |
 | `docs/diagrams/`, `docs/test-reports/` | Reserved for diagrams and test reports (empty for now) |
 | `k8s/` | Reserved for Kubernetes manifests (see [Roadmap](#roadmap)) |
