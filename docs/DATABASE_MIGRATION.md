@@ -70,7 +70,7 @@ read -r -s -p "Neon password: " NEON_PASSWORD; echo
 export NEON_PASSWORD
 ```
 
-Inspect PostgreSQL version, extensions, Flyway history, and pending asynchronous work:
+Inspect PostgreSQL major version, extensions, Flyway history, and pending asynchronous work **before** running `pg_dump` with PostgreSQL 17 client tools:
 
 **`[Ubuntu EC2]`**
 ```bash
@@ -79,7 +79,7 @@ docker run --rm \
   -e PGSSLMODE="require" \
   postgres:17 \
   psql -v ON_ERROR_STOP=1 -h "$NEON_HOST" -U "$NEON_USER" -d "$NEON_DB" -c "
-    SELECT version();
+    SELECT current_setting('server_version_num')::int AS server_version_num, version();
     SELECT extname, extversion FROM pg_extension ORDER BY extname;
     SELECT installed_rank, version, description, success FROM public.flyway_schema_history ORDER BY installed_rank;
     SELECT count(*) AS unpublished_outbox_events FROM delivery.outbox_events WHERE published_at IS NULL;
@@ -88,7 +88,11 @@ docker run --rm \
   "
 ```
 
-**STOP if** any row in `public.flyway_schema_history` has `success = f`, or if the migrations in Neon do not match `/opt/swiftdrop/swiftdrop-backend/src/main/resources/db/migration`.
+### Mandatory Pre-Dump Compatibility Gates (STOP if any fail)
+
+1. **PostgreSQL major version**: Confirm `server_version_num < 180000` (PostgreSQL 17 or earlier). `postgres:17`'s `pg_dump` cannot dump a PostgreSQL 18+ server; if Neon has been upgraded to PG 18+, STOP and use matching PG 18+ client and target images.
+2. **PostgreSQL extensions**: Confirm `pg_extension` contains only built-in `plpgsql` (and no application-table dependency on Neon-proprietary extensions). If any non-built-in or Neon-specific extension (e.g. `neon`, `pg_stat_statements`) appears in `pg_extension`, inspect `dump_toc.txt` in Section 5 for `EXTENSION` entries — an unsupported extension inside `pg_restore --single-transaction` will abort the restore cleanly and must be handled explicitly before cutover.
+3. **Flyway history**: Confirm every row in `public.flyway_schema_history` has `success = t` and matches `/opt/swiftdrop/swiftdrop-backend/src/main/resources/db/migration`.
 
 ---
 
@@ -413,77 +417,107 @@ docker compose --env-file .env.production -f docker-compose.prod.yml exec -T pos
 
 ---
 
-## 9. Safe Application Startup & Controlled-Access Acceptance Testing
+## 9. Staged Application Startup & Controlled Acceptance Testing
 
-### Step 9.1: Start `backend` first and verify strict Flyway validation
+> **CRITICAL WARNING ABOUT BACKGROUND WORKERS**
+> Even while AWS Security Group port `443` blocks public HTTP traffic, starting `backend` with production worker flags enabled immediately starts `OutboxRelay`, `ParcelNotificationConsumer`, `ParcelEmailWorker`, and `WebhookDispatcher`. Those workers mutate AWS PostgreSQL rows AND can send **real external emails and merchant webhook HTTP POSTs** for any pending/retriable records migrated from Neon.
+>
+> Follow the two-phase startup below so you validate the restored data **before** enabling real external side effects.
+
+### Phase 9A: Isolated Validation Startup (Outbound Workers Paused)
+
+1. Temporarily restrict AWS Security Group port `443` to `<YOUR_IP>/32` (after Caddy finishes initial Let's Encrypt certificate issuance over port `80`).
+2. Start `backend`, `frontend`, and `caddy` with outbound workers explicitly paused via one-shot command-line overrides (do **not** edit `.env.production` — keep your validated `.env.production` intact):
 
 **`[Ubuntu EC2]`**
 ```bash
 set -euo pipefail
 cd /opt/swiftdrop/swiftdrop-deploy
-docker compose --env-file .env.production -f docker-compose.prod.yml up -d --build backend
-docker compose --env-file .env.production -f docker-compose.prod.yml logs -f backend
+
+# Keep outbound workers paused during read-only data & schema validation (no external emails/webhooks)
+SWIFTDROP_OUTBOX_RELAY_ENABLED=false \
+SWIFTDROP_NOTIFICATIONS_CONSUMER_ENABLED=false \
+SWIFTDROP_NOTIFICATIONS_EMAIL_WORKER_ENABLED=false \
+SWIFTDROP_WEBHOOKS_DISPATCHER_ENABLED=false \
+  docker compose --env-file .env.production -f docker-compose.prod.yml up -d --build
+
+docker compose --env-file .env.production -f docker-compose.prod.yml logs --tail 100 backend
 ```
 
-Confirm in logs:
-- Connected as non-superuser `DB_APP_USER`
-- `Successfully validated 31 migrations` (with `FLYWAY_IGNORE_MIGRATION_PATTERNS=` empty)
-- `Started SwiftdropBackendApplication`
-- **Zero** `A webhook secret could not be decrypted` errors
+3. Verify in logs and via **read-only** browser/API checks from `<YOUR_IP>`:
+   - Connected as non-superuser `DB_APP_USER`
+   - `Successfully validated 31 migrations` (with `FLYWAY_IGNORE_MIGRATION_PATTERNS=` empty)
+   - `Started SwiftdropBackendApplication`
+   - **Zero** `A webhook secret could not be decrypted` errors
+   - Existing users can log in; existing parcels, status histories, PDF receipts, and customer addresses load accurately
+   - Existing delivered parcel proof photos render from Cloudinary
+   - **Do NOT** create synthetic write records or trigger live merchant webhook pings during Phase 9A if you wish to avoid mutating the restored database prior to Go-Live. *(Note: `AccountSeeder` only writes to `identity.users` if `ADMIN_EMAIL` does not already exist in the restored Neon database; confirm your `ADMIN_EMAIL` already exists in Neon.)*
 
-### Step 9.2: Start `frontend` and `caddy` under controlled access
+### Phase 9B: Production Go-Live (Enable Outbound Workers & Open Public Traffic)
 
-Before opening public traffic:
-1. Optionally restrict AWS Security Group port `443` temporarily to `<YOUR_IP>/32` (after Caddy completes initial Let's Encrypt issuance over port `80`).
-2. Start `frontend` and `caddy`:
-   ```bash
-   docker compose --env-file .env.production -f docker-compose.prod.yml up -d --build frontend caddy
-   docker compose --env-file .env.production -f docker-compose.prod.yml ps
-   ```
-3. Run controlled acceptance checks (using admin/internal test accounts only):
-   - Existing users log in with existing passwords.
-   - Existing parcels, histories, PDF receipts, and customer addresses load properly.
-   - Existing delivered parcel proof photos still render from Cloudinary.
-   - Existing merchant webhook subscriptions decrypt cleanly (trigger a test ping only on an authorized internal receiver).
-   - Pending `delivery.outbox_events` (`published_at IS NULL`) drain to `0`.
-4. Once acceptance testing passes, open Security Group port `443` to `0.0.0.0/0` and `::/0` (and switch public DNS if not already pointing to `<EC2_PUBLIC_IP>`).
+Once Phase 9A passes cleanly:
+
+**`[Ubuntu EC2]`**
+```bash
+set -euo pipefail
+cd /opt/swiftdrop/swiftdrop-deploy
+
+# Validate effective configuration in a CLEAN shell (confirming no worker-pause overrides remain exported)
+./scripts/validate-prod-env.sh .env.production
+
+# Recreate backend with all production workers enabled from .env.production
+docker compose --env-file .env.production -f docker-compose.prod.yml up -d
+docker compose --env-file .env.production -f docker-compose.prod.yml ps
+```
+
+1. Open **Admin → Settings / System Info** and confirm `Database: Connected`, `RabbitMQ: Connected`, and `Outbox Relay: Enabled`.
+2. Confirm RabbitMQ queues (`dispatch.q`, `notifications.q`, `webhooks.q`) have active consumers and any legitimate migrated unpublished outbox rows drain to `0`.
+3. Open AWS Security Group port `443` to `0.0.0.0/0` and `::/0` (and switch public DNS to `<EC2_PUBLIC_IP>` if not already pointed).
 
 ---
 
 ## 10. Rollback Safety & Recovery Procedures
 
-Rollback strategy depends strictly on whether **real production writes** have occurred on AWS PostgreSQL.
+Never assume rollback to Neon is lossless merely because public HTTP traffic has not started. Rollback safety depends strictly on whether **any database write or external side effect** (including background worker activity) has occurred on AWS.
 
-### Phase A: Rollback BEFORE production writes (maintenance window / controlled access)
+### Stage 1: Rollback BEFORE `backend` startup and BEFORE any external side effects
 
-If a defect is found **before** public users, merchants, or couriers have written new records to AWS PostgreSQL:
-1. Stop AWS application containers (`docker compose --env-file .env.production -f docker-compose.prod.yml stop caddy frontend backend`).
-2. Because Neon was frozen and untouched and zero production writes occurred on AWS, re-enabling the previous Neon environment is **lossless**.
-3. **Guarded retry on a confirmed-unused target DB**: Only if you explicitly confirm zero production writes exist on the AWS database (e.g., Caddy was never opened to public traffic and `SELECT max(created_at) FROM delivery.parcels;` matches the Neon dump timestamp), you may reset the unused target volume before retrying Sections 6–8:
-   ```bash
-   # SAFETY CHECK: Confirm caddy is stopped and no production writes exist before resetting!
-   cd /opt/swiftdrop/swiftdrop-deploy
-   PG_ADMIN=$(./scripts/read-env-var.sh .env.production POSTGRES_USER)
-   PG_DB=$(./scripts/read-env-var.sh .env.production POSTGRES_DB)
-   docker compose --env-file .env.production -f docker-compose.prod.yml exec -T postgres \
-     psql -v ON_ERROR_STOP=1 -U "$PG_ADMIN" -d "$PG_DB" -c \
-     "SELECT max(created_at) AS latest_parcel, count(*) AS total_parcels FROM delivery.parcels;"
+Applies strictly during Sections 5–8 (only `postgres` and `rabbitmq` running; `backend` never started):
+- Zero application database writes, zero background worker runs, zero external emails or webhooks have occurred.
+- Reverting to the frozen Neon database is **genuinely lossless**.
+- **Guarded target volume reset (only after confirming `backend` was never started)**:
+  ```bash
+  set -euo pipefail
+  cd /opt/swiftdrop/swiftdrop-deploy
+  docker compose --env-file .env.production -f docker-compose.prod.yml ps
+  # Confirm backend, frontend, and caddy were never started, then:
+  docker compose --env-file .env.production -f docker-compose.prod.yml down
+  docker volume ls --filter name=postgres_data
+  # Only remove the confirmed unused target volume:
+  # docker volume rm <EXACT_CONFIRMED_UNUSED_VOLUME_NAME>
+  ```
 
-   # ONLY after verifying this is a disposable/unused target database:
-   docker compose --env-file .env.production -f docker-compose.prod.yml down
-   # Inspect volume name first; never delete a volume with live production data:
-   docker volume ls --filter name=postgres_data
-   # docker volume rm <EXACT_CONFIRMED_UNUSED_VOLUME_NAME>
-   ```
+### Stage 2: Rollback during Phase 9A (Isolated Validation with Outbound Workers Paused)
 
-### Phase B: Rollback AFTER production writes (post-cutover live traffic)
+If a defect is discovered during Phase 9A (while outbound workers were paused and port `443` was restricted to `<YOUR_IP>/32`):
+- No external emails or merchant webhooks were sent by background workers.
+- Stop `caddy`, `frontend`, and `backend` immediately (`docker compose --env-file .env.production -f docker-compose.prod.yml stop caddy frontend backend`).
+- Verify zero unexpected database writes occurred by re-running `row_counts.sql` and diffing against `source_row_counts.txt` (`diff -u /opt/swiftdrop/migration/source_row_counts.txt /opt/swiftdrop/migration/current_row_counts.txt`).
+  - If row counts and timestamps are unchanged, reverting to frozen Neon is lossless.
+  - If any writes occurred (e.g., `AccountSeeder` inserted a new admin or a tester booked a parcel), treat as **Stage 3** below.
 
-Once live users, merchants, or couriers have created or updated records on AWS PostgreSQL, **reverting blindly to the frozen Neon database is NOT lossless** — any bookings, status updates, payments, user registrations, or webhook configs written after cutover would be lost or diverged.
+### Stage 3: Rollback AFTER database writes OR real external side effects (including background workers)
 
-Required procedure if an incident happens after live writes begin:
-1. **Prefer forward-fix or code-only rollback** (keeping AWS PostgreSQL intact with all live writes).
+Once **any** of the following has happened — **even before public HTTP traffic opens** — reverting blindly to frozen Neon is **NOT lossless** and risks **duplicate emails and duplicate webhook deliveries**:
+- Phase 9B started background workers (`OutboxRelay`, `ParcelNotificationConsumer`, `ParcelEmailWorker`, `WebhookDispatcher`), which may have published outbox events, sent real customer emails, or delivered real merchant webhooks (while Neon still holds those rows as unpublished/`PENDING`!).
+- Any user, merchant, courier, admin, or seeder wrote or updated rows in AWS PostgreSQL.
+
+Mandatory Stage 3 recovery procedure:
+1. **Prefer forward-fix or code-only rollback on AWS PostgreSQL** (keeps all live writes and exact delivery/notification state intact).
 2. **If you must freeze and recover**:
-   - Stop `caddy`, `frontend`, and `backend` immediately to prevent further writes.
-   - Take a full `pg_dump` backup of AWS PostgreSQL first (`/opt/swiftdrop/backups/backup.sh`) and verify its SHA-256 checksum.
-   - Only revert to Neon if the team explicitly accepts exporting and reconciling post-cutover rows (`created_at >= <CUTOVER_UTC>`) from the AWS dump into Neon before reopening traffic.
-3. Keep the frozen Neon database intact for at least 7 days of clean AWS operation, and store the verified cutover dump securely under `/opt/swiftdrop/backups/` (mode `600`).
+   - Stop `caddy`, `frontend`, and `backend` immediately to halt all writes and outbound workers.
+   - Take a full verified `pg_dump` of AWS PostgreSQL first (`/opt/swiftdrop/backups/backup.sh`).
+   - Do **not** blindly point live workers back at frozen Neon without first reconciling:
+     - All post-cutover database mutations (`created_at`/`updated_at >= <CUTOVER_UTC>`), AND
+     - All `delivery.outbox_events`, `notifications.parcel_notification`, and `webhooks.deliveries` rows already processed/sent on AWS (so restarting Neon workers does not send duplicate emails or duplicate webhooks to customers and merchants).
+3. Keep the frozen Neon database intact for at least 7 days of clean AWS operation, and retain the verified cutover dump securely under `/opt/swiftdrop/backups/` (mode `600`).

@@ -288,7 +288,7 @@ Fill in every section carefully:
 - `JAVA_TOOL_OPTIONS=-Xms512m -Xmx2048m -XX:MaxMetaspaceSize=384m`
 - External integration values from Section 11 below.
 
-Run the preflight validator (never prints secrets, never sources `.env.production` in Bash, and verifies Docker Compose interpolation parity):
+Run the preflight validator (resolves the **effective** Docker Compose configuration in memory, never prints secrets, never sources `.env.production` in Bash, and catches conflicting shell environment overrides):
 
 **`[Ubuntu EC2]`**
 ```bash
@@ -296,9 +296,11 @@ chmod +x scripts/read-env-var.sh scripts/validate-prod-env.sh postgres/init/01-c
 ./scripts/validate-prod-env.sh .env.production
 ```
 
-*(For an explicit demo/staging deployment where `SEED_DEMO_USERS=true` with a strong `DEMO_PASSWORD` is intentionally required, pass `--allow-demo`: `./scripts/validate-prod-env.sh --allow-demo .env.production`.)*
+- **Strict full-feature production mode (default)**: requires `NEXT_PUBLIC_GOOGLE_LOGIN_ENABLED=true` with valid Google OAuth credentials, `ASSISTANT_PROVIDER=gemini` with `GEMINI_API_KEY`, `SEED_DEMO_USERS=false`, `COOKIE_SECURE=true`, strict Flyway validation, Cloudinary, SMTP, RabbitMQ, least-privilege DB roles, and all production background workers enabled.
+- **Optional demo/reduced mode (`--allow-demo`)**: only when explicitly deploying without Google OAuth, with `ASSISTANT_PROVIDER=rules`, or with `SEED_DEMO_USERS=true` (requires strong `DEMO_PASSWORD`), pass `--allow-demo`:
+  `./scripts/validate-prod-env.sh --allow-demo .env.production`
 
-Fix any reported `ERROR` before proceeding.
+Fix any reported `ERROR` (including any unintended exported shell variables that override `.env.production`) before proceeding.
 
 ---
 
@@ -325,12 +327,12 @@ Fix any reported `ERROR` before proceeding.
 
 If you are migrating existing data from the shared Neon database into the EC2 Docker PostgreSQL container, **stop here and follow [docs/DATABASE_MIGRATION.md](./DATABASE_MIGRATION.md) BEFORE starting the `backend` container for the first time.**
 
-Summary of safe order when migrating:
-1. Freeze writes across all existing backends and drain active RabbitMQ queues.
-2. Start **only** `postgres` and `rabbitmq` (this creates the non-superuser `DB_APP_USER` role automatically).
+Summary of safe staged order when migrating:
+1. Verify Neon PostgreSQL major version (`<= 17`) and extensions, freeze writes across all existing backends, and drain active RabbitMQ queues.
+2. Start **only** `postgres` and `rabbitmq` (this creates the non-superuser `DB_APP_USER` role automatically with zero password logging).
 3. Atomically restore the Neon dump into Docker `postgres` owned by `DB_APP_USER` (`pg_restore --single-transaction --exit-on-error --no-owner --no-privileges --role="$DB_APP_USER"`) and verify exact row counts.
-4. Start `backend` (Flyway validates `public.flyway_schema_history` cleanly as `DB_APP_USER`).
-5. Start `frontend` and `caddy`, run controlled-access acceptance tests, then open public access.
+4. **Stage 2A (Isolated validation)**: Start `backend`, `frontend`, and `caddy` under controlled IP access with outbound workers paused (`SWIFTDROP_OUTBOX_RELAY_ENABLED=false`, `SWIFTDROP_NOTIFICATIONS_CONSUMER_ENABLED=false`, `SWIFTDROP_NOTIFICATIONS_EMAIL_WORKER_ENABLED=false`, `SWIFTDROP_WEBHOOKS_DISPATCHER_ENABLED=false`) to verify strict Flyway validation and read-only data integrity without triggering external emails or webhooks.
+5. **Stage 2B (Go-live)**: Re-run `./scripts/validate-prod-env.sh .env.production` in a clean shell, start the full stack with production workers enabled, verify migrated queues drain cleanly, then open public port `443` and DNS.
 
 For a **brand-new empty database** (no Neon migration), you can start the full stack directly in Section 12.
 
