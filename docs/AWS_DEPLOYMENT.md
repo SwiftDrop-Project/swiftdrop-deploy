@@ -1,50 +1,77 @@
 # SwiftDrop — AWS EC2 Production Deployment Guide
 
-This guide walks through deploying the full SwiftDrop stack (Next.js frontend, Spring Boot backend, PostgreSQL 17, RabbitMQ 4, and Caddy 2 with automatic HTTPS) on a single Ubuntu AWS EC2 instance using Docker Compose.
+This guide walks through deploying the full SwiftDrop stack (Next.js frontend, Spring Boot backend, PostgreSQL 17, RabbitMQ 4, and Caddy 2 with automatic HTTPS) on the provisioned Ubuntu AWS EC2 instance using Docker Compose.
 
 > **Conventions used in this guide**
 > - Commands marked **`[Windows PowerShell]`** are run on your local Windows laptop.
 > - Commands marked **`[Ubuntu EC2]`** are run on the AWS EC2 server over SSH.
 > - Values inside angle brackets like `<YOUR_DOMAIN>` or `<EC2_PUBLIC_IP>` are **placeholders** — replace them with your real values (without keeping the `< >` brackets).
 > - Never commit `.env.production` or share real secrets in Git, issues, or pull requests.
+> - Never source `.env.production` in Bash (`source` / `.`) — use `./scripts/read-env-var.sh` instead.
 
 ---
 
 ## 1. AWS Account and Billing Safeguards
 
-Before launching any EC2 instance, set up billing protection so you never receive an unexpected bill:
+Ensure billing protection is enabled on your AWS account (especially on the AWS Free Plan):
 
 1. Sign in to the AWS Management Console as your IAM administrator user (avoid using the root account for daily work; enable MFA on both root and IAM admin).
 2. Open **Billing and Cost Management** → **Budgets** → **Create budget**.
-3. Choose **Customize (advanced)** → **Cost budget** → set a monthly limit (for example, `$15` or `$25` USD) and configure email alerts at **50%**, **80%**, and **100%** of actual and forecasted spend.
+3. Create a **Zero-spend** or low-threshold **Cost budget** (for example, `$5`–`$15` USD/month) with email alerts at **50%**, **80%**, and **100%** of actual and forecasted spend.
 4. Open **Billing preferences** → enable **Receive AWS Free Tier alerts** and **Receive Billing Alerts**.
-5. Pick one AWS Region close to Sri Lanka (for example, **`ap-south-1` (Mumbai)** or **`ap-southeast-1` (Singapore)**) and keep all resources (EC2, Elastic IP, EBS volume) in that same region.
+5. Keep all supporting resources (Elastic IP, EBS snapshots, optional S3 backup bucket) in **`ap-south-1` (Mumbai)** alongside your EC2 instance.
 
 ---
 
-## 2. EC2 Instance Creation & Recommended Sizing
+## 2. Provisioned EC2 Instance, Memory Budget & Storage Plan
 
-### Recommended instance size and storage
+The production EC2 instance is **already provisioned** — do **not** launch a duplicate instance:
 
-| Resource | Recommended Minimum | Comfortable Production | Why |
-|---|---|---|---|
-| **OS Image (AMI)** | Ubuntu Server 24.04 LTS (64-bit x86) | Ubuntu Server 24.04 LTS (64-bit x86) | Long-term support, native Docker CE packages |
-| **Instance Type** | **`t3.medium`** (2 vCPU, 4 GB RAM) | **`t3.large`** (2 vCPU, 8 GB RAM) | Building Spring Boot + Next.js + running JVM, PostgreSQL, RabbitMQ, and Caddy together needs at least 4 GB RAM (1 GB `t3.micro` will OOM during builds or runtime) |
-| **Root EBS Volume** | **30 GB `gp3`** | **40–50 GB `gp3`** | Holds Docker images, build cache, PostgreSQL data, RabbitMQ data, and local backup dumps |
-| **Swap File** | 2 GB swap file (configured below) | 2 GB swap file | Safety cushion during `docker compose build` |
-| **Static IP** | **Elastic IP** attached to EC2 | **Elastic IP** attached to EC2 | Keeps the public IP unchanged across instance stops/starts |
+| Specification | Provisioned Value |
+|---|---|
+| **AWS Region** | `ap-south-1` (Mumbai) |
+| **OS Image (AMI)** | Ubuntu Server 24.04 LTS (`x86_64`) |
+| **Instance Type** | **`m7i-flex.large`** (2 vCPU, **8 GiB RAM**) |
+| **Root EBS Volume** | **40 GiB encrypted `gp3`** |
+| **Billing Plan** | AWS Free Plan |
 
-### Launch steps (AWS Console)
+### Static Elastic IP
 
-1. Open **EC2** → **Instances** → **Launch instances**.
-2. **Name**: `swiftdrop-prod`
-3. **AMI**: Ubuntu Server 24.04 LTS (HVM), SSD Volume Type (`x86_64`).
-4. **Instance type**: `t3.medium` (4 GB RAM) or larger.
-5. **Key pair**: Click **Create new key pair** → Name `swiftdrop-prod-key` → Type `RSA` → Format `.pem` → download and save to `C:\Users\<YOUR_WINDOWS_USER>\.ssh\swiftdrop-prod-key.pem`.
-6. **Network settings**: Create a new security group named `swiftdrop-prod-sg` (configured in Section 3 below).
-7. **Configure storage**: `30` GiB `gp3` (encrypted recommended).
-8. Click **Launch instance**.
-9. Open **EC2** → **Network & Security** → **Elastic IPs** → **Allocate Elastic IP address** → **Actions** → **Associate Elastic IP address** → select `swiftdrop-prod`. Record this IP as `<EC2_PUBLIC_IP>`.
+If you have not already attached an Elastic IP to this instance:
+1. Open **EC2** → **Network & Security** → **Elastic IPs** → **Allocate Elastic IP address** (in `ap-south-1`).
+2. Select **Actions** → **Associate Elastic IP address** → choose your `m7i-flex.large` instance.
+3. Record this IP as `<EC2_PUBLIC_IP>`.
+
+### Memory Budget (`m7i-flex.large` — 8 GiB / 8,192 MiB RAM)
+
+In `docker-compose.prod.yml`, the Spring Boot backend uses an explicit JVM ceiling instead of an unconstrained host percentage:
+
+```env
+JAVA_TOOL_OPTIONS=-Xms512m -Xmx2048m -XX:MaxMetaspaceSize=384m
+```
+
+*(Why: Without a container memory cap, `-XX:MaxRAMPercentage=75.0` on an 8 GiB host allows the JVM heap alone to grow to 6 GiB, starving PostgreSQL, RabbitMQ, and the OS page cache.)*
+
+| Component | Planned Working Range | Notes |
+|---|---|---|
+| **Spring Boot backend (Java 21)** | ~0.6–2.4 GiB RSS (`-Xmx2048m`, `-XX:MaxMetaspaceSize=384m`) | Covers Spring Boot, Hibernate, PDFBox receipt rendering, Cloudinary/Gemini HTTP clients, and in-memory STOMP broker |
+| **PostgreSQL 17** | ~0.3–1.5 GiB (buffer pool + OS page cache) | Dedicated container replacing Neon |
+| **RabbitMQ 4** | ~0.2–0.8 GiB | Durable queues (`dispatch.q`, `notifications.q`, `webhooks.q`, `notifications.dlq`) |
+| **Next.js 16 standalone (`frontend`)** | ~0.1–0.5 GiB | Serves pages and static assets |
+| **Caddy 2** | ~0.05–0.15 GiB | HTTPS termination, reverse proxy, WebSockets |
+| **Ubuntu 24.04 OS + Docker + headroom** | ~2.5–4.5 GiB free | Keeps Linux filesystem cache healthy; plus 2 GiB swap file for `docker compose build` spikes |
+
+### Storage & Backup Retention Plan (40 GiB Encrypted `gp3` EBS)
+
+| Usage Area | Estimated Footprint | Management / Retention |
+|---|---|---|
+| Ubuntu 24.04 OS + packages | ~3–4 GiB | Regular `apt-get autoremove` |
+| 2 GiB swap file (`/swapfile`) | 2 GiB | Build-time safety cushion |
+| Docker images + build cache | ~5–8 GiB | Run `docker image prune -f` after verified releases |
+| PostgreSQL + RabbitMQ named volumes | ~1–6 GiB (grows with usage) | Persistent named volumes (`postgres_data`, `rabbitmq_data`) |
+| Docker container logs | <= 250 MiB max | Bounded by `max-size: 10m`, `max-file: 5` across 5 containers |
+| Local PostgreSQL backups (`/opt/swiftdrop/backups`) | ~1–4 GiB | Daily cron keeps last **14 days**; monitor disk with `df -h` (act before 80% full) and optionally sync to encrypted private S3 |
+| Free headroom | ~15–25 GiB | Leaves ample room for upgrades, dumps, and growth |
 
 ---
 
@@ -52,7 +79,7 @@ Before launching any EC2 instance, set up billing protection so you never receiv
 
 Only Caddy's HTTP/HTTPS ports and SSH (restricted to your IP) should be open to the internet. **Never open PostgreSQL (5432), RabbitMQ (5672/15672), Backend (8080), Frontend (3000), Mailpit (8025/1025), or Adminer (8081).**
 
-### Inbound rules for `swiftdrop-prod-sg`
+### Inbound rules
 
 | Type | Protocol | Port | Source | Purpose |
 |---|---|---|---|---|
@@ -60,6 +87,8 @@ Only Caddy's HTTP/HTTPS ports and SSH (restricted to your IP) should be open to 
 | HTTP | TCP | 80 | `0.0.0.0/0` and `::/0` | Let's Encrypt ACME challenge & HTTP → HTTPS redirect |
 | HTTPS | TCP | 443 | `0.0.0.0/0` and `::/0` | Public HTTPS web app, API, OAuth, and WSS traffic |
 | Custom UDP (optional) | UDP | 443 | `0.0.0.0/0` and `::/0` | HTTP/3 (QUIC) via Caddy |
+
+> **Tip for initial cutover acceptance testing:** Before exposing SwiftDrop to all users during a Neon migration cutover, you can temporarily restrict port `443` inbound to `<YOUR_IP>/32` (while keeping port `80` open briefly for Let's Encrypt HTTP-01 issuance), complete acceptance checks, and then open `443` to `0.0.0.0/0` and `::/0`.
 
 ### Outbound rules
 
@@ -73,7 +102,7 @@ Keep the default **All traffic** outbound (`0.0.0.0/0`) so the backend can reach
 
 **`[Windows PowerShell]`**
 ```powershell
-$keyPath = "$HOME\.ssh\swiftdrop-prod-key.pem"
+$keyPath = "$HOME\.ssh\<YOUR_KEY_NAME>.pem"
 icacls $keyPath /inheritance:r
 icacls $keyPath /grant:r "$($env:USERNAME):(R)"
 ```
@@ -82,19 +111,19 @@ icacls $keyPath /grant:r "$($env:USERNAME):(R)"
 
 **`[Windows PowerShell]`**
 ```powershell
-ssh -i "$HOME\.ssh\swiftdrop-prod-key.pem" ubuntu@<EC2_PUBLIC_IP>
+ssh -i "$HOME\.ssh\<YOUR_KEY_NAME>.pem" ubuntu@<EC2_PUBLIC_IP>
 ```
 
 Accept the host fingerprint prompt (`yes`) on first login.
 
-### First-boot OS updates, firewall, and 2 GB swap file
+### First-boot OS updates, firewall, and 2 GiB swap file
 
 **`[Ubuntu EC2]`**
 ```bash
 sudo apt-get update && sudo apt-get upgrade -y
-sudo apt-get install -y ca-certificates curl git gnupg ufw postgresql-client
+sudo apt-get install -y ca-certificates curl git gnupg ufw
 
-# Add 2 GB swap cushion for Docker builds on 4 GB RAM instances
+# Add 2 GiB swap cushion for Docker build spikes
 if [ ! -f /swapfile ]; then
   sudo fallocate -l 2G /swapfile
   sudo chmod 600 /swapfile
@@ -150,7 +179,7 @@ systemctl is-enabled docker
 
 ## 6. Cloning the Repositories
 
-Clone all three repositories **side by side** under `/opt/swiftdrop` (or `~/swiftdrop`). `docker-compose.prod.yml` builds `../swiftdrop-backend` and `../swiftdrop-frontend` relative to `swiftdrop-deploy`.
+Clone all three repositories **side by side** under `/opt/swiftdrop`. `docker-compose.prod.yml` builds `../swiftdrop-backend` and `../swiftdrop-frontend` relative to `swiftdrop-deploy`.
 
 **`[Ubuntu EC2]`**
 ```bash
@@ -177,14 +206,14 @@ Expected layout:
 
 ## 7. Domain and DNS Configuration
 
-Caddy automatically obtains and renews a free Let's Encrypt TLS certificate as soon as your domain resolves to `<EC2_PUBLIC_IP>`.
+Caddy automatically obtains and renews a free Let's Encrypt TLS certificate once your domain resolves to `<EC2_PUBLIC_IP>`.
 
 1. At your DNS provider (Route 53, Cloudflare, Namecheap, etc.), create an **`A` record**:
    - **Name**: `swiftdrop` (for `swiftdrop.<YOUR_ROOT_DOMAIN>`) or `@` (for `<YOUR_ROOT_DOMAIN>`)
    - **Type**: `A`
    - **Value**: `<EC2_PUBLIC_IP>`
    - **TTL**: `300` seconds
-   - If using Cloudflare, set Proxy status to **DNS only (grey cloud)** while issuing certificates and for direct WebSocket/Caddy TLS termination (or configure Cloudflare Full Strict SSL later).
+   - If using Cloudflare, set Proxy status to **DNS only (grey cloud)** while issuing certificates and for direct WebSocket/Caddy TLS termination.
 2. Verify DNS propagation before starting Caddy:
 
 **`[Windows PowerShell]`**
@@ -216,15 +245,21 @@ Generate strong secrets (avoiding `$` characters because Docker Compose interpol
 
 **`[Ubuntu EC2]`**
 ```bash
-# Run once per secret you need (POSTGRES_PASSWORD, RABBITMQ_PASSWORD, ADMIN_PASSWORD, JWT_SECRET, etc.)
+# Run once per unique secret (POSTGRES_PASSWORD, DB_APP_PASSWORD, RABBITMQ_PASSWORD, ADMIN_PASSWORD, JWT_SECRET, etc.)
 openssl rand -base64 36 | tr -d '=\n'
 ```
 
+### Least-Privilege PostgreSQL Roles
+
+`docker-compose.prod.yml` separates PostgreSQL administration from runtime application access:
+- **`POSTGRES_USER` (`swiftdrop_admin`) + `POSTGRES_PASSWORD`**: PostgreSQL superuser used **only** inside the `postgres` container for initialization, backups (`pg_dump`), and atomic restores (`pg_restore`). Never passed to `backend`.
+- **`DB_APP_USER` (`swiftdrop_app`) + `DB_APP_PASSWORD`**: Non-superuser role (`NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS`) created automatically on first database initialization by `postgres/init/01-create-app-user.sh` and used exclusively by the Spring Boot backend and Flyway.
+
 > **CRITICAL FOR NEON DATA MIGRATION**
-> If you are migrating existing data from the shared Neon database:
-> - Preserve the effective **`WEBHOOK_ENCRYPTION_KEY`** (if it was empty on Neon, it used the Neon environment's `JWT_SECRET`) so existing encrypted merchant webhook signing secrets remain decryptable.
-> - Preserve the effective **`VERIFICATION_CODE_SECRET`** (if empty on Neon, it derived from the Neon environment's `JWT_SECRET`).
-> - Do not silently rotate these keys without re-encrypting or instructing merchants to rotate webhook secrets.
+> If migrating existing data from Neon:
+> - Preserve the exact effective **`WEBHOOK_ENCRYPTION_KEY`** (if empty on Neon, it inherited Neon's `JWT_SECRET`) so existing encrypted merchant webhook secrets remain decryptable.
+> - Preserve the exact effective **`VERIFICATION_CODE_SECRET`** (if empty on Neon, it derived from Neon's `JWT_SECRET`).
+> - Never silently rotate or alter migrated keys to satisfy a validator.
 
 Edit `.env.production`:
 
@@ -236,35 +271,40 @@ nano .env.production
 Fill in every section carefully:
 - `SITE_ADDRESS=<YOUR_DOMAIN>` (example: `swiftdrop.example.com`)
 - `CADDY_EMAIL=<YOUR_OPS_EMAIL>`
-- `FRONTEND_URL=https://<YOUR_DOMAIN>` (no trailing slash)
-- `NEXT_PUBLIC_API_URL=https://<YOUR_DOMAIN>/api/v1` (no trailing slash)
-- `POSTGRES_DB=swiftdrop`, `POSTGRES_USER=swiftdrop`, `POSTGRES_PASSWORD=<STRONG_PASSWORD>`
+- `FRONTEND_URL=https://<YOUR_DOMAIN>` (must equal `https://<SITE_ADDRESS>`, no trailing slash)
+- `NEXT_PUBLIC_API_URL=https://<YOUR_DOMAIN>/api/v1` (must equal `${FRONTEND_URL}/api/v1`, no trailing slash)
+- `POSTGRES_DB=swiftdrop`, `POSTGRES_USER=swiftdrop_admin`, `POSTGRES_PASSWORD=<STRONG_SUPERUSER_PASSWORD>`
+- `DB_APP_USER=swiftdrop_app`, `DB_APP_PASSWORD=<STRONG_UNIQUE_APP_PASSWORD>`
 - `RABBITMQ_USER=swiftdrop`, `RABBITMQ_PASSWORD=<STRONG_PASSWORD>`
 - `SWIFTDROP_OUTBOX_RELAY_ENABLED=true`
 - `SWIFTDROP_NOTIFICATIONS_CONSUMER_ENABLED=true`
 - `SWIFTDROP_NOTIFICATIONS_EMAIL_WORKER_ENABLED=true`
+- `SWIFTDROP_WEBHOOKS_DISPATCHER_ENABLED=true`
 - `JWT_SECRET=<AT_LEAST_32_CHARS>`
 - `COOKIE_SECURE=true`
 - `ADMIN_EMAIL=<ADMIN_EMAIL>`, `ADMIN_PASSWORD=<STRONG_ADMIN_PASSWORD>`
 - `SEED_DEMO_USERS=false`
 - `FLYWAY_IGNORE_MIGRATION_PATTERNS=` (leave empty so missing/future migrations fail loudly)
-- External integration values from Sections 10–11 below.
+- `JAVA_TOOL_OPTIONS=-Xms512m -Xmx2048m -XX:MaxMetaspaceSize=384m`
+- External integration values from Section 11 below.
 
-Run the preflight validator (never prints secrets):
+Run the preflight validator (never prints secrets, never sources `.env.production` in Bash, and verifies Docker Compose interpolation parity):
 
 **`[Ubuntu EC2]`**
 ```bash
-chmod +x scripts/validate-prod-env.sh
+chmod +x scripts/read-env-var.sh scripts/validate-prod-env.sh postgres/init/01-create-app-user.sh
 ./scripts/validate-prod-env.sh .env.production
 ```
+
+*(For an explicit demo/staging deployment where `SEED_DEMO_USERS=true` with a strong `DEMO_PASSWORD` is intentionally required, pass `--allow-demo`: `./scripts/validate-prod-env.sh --allow-demo .env.production`.)*
 
 Fix any reported `ERROR` before proceeding.
 
 ---
 
-## 9. Caddy HTTPS Configuration
+## 9. Caddy HTTPS Configuration & Log Privacy
 
-`Caddyfile` is already configured for same-origin HTTPS routing:
+`Caddyfile` is configured for same-origin HTTPS routing:
 
 | Incoming Path | Upstream Service | Purpose |
 |---|---|---|
@@ -274,9 +314,10 @@ Fix any reported `ERROR` before proceeding.
 | `/actuator/health` | `backend:8080` | Minimal `{"status":"UP"}` health probe (details disabled) |
 | All other paths (`/*`, including `/login`) | `frontend:3000` | Next.js pages, static assets, `/auth/callback`, role portals |
 
+- **Access log scrubbing**: Caddy's JSON access log filter explicitly deletes sensitive query parameters (`code`, `state`, `scope`, `authuser`, `prompt`, `token`, `api_key`) and sensitive headers (`Authorization`, `Cookie`, `X-Api-Key`, `Set-Cookie`) so Google OAuth authorization codes, merchant API keys, and session cookies are never retained in logs.
 - Swagger UI (`/swagger-ui*`) and OpenAPI (`/v3/api-docs*`) are disabled in production (`SPRINGDOC_SWAGGER_UI_ENABLED=false`, `SPRINGDOC_API_DOCS_ENABLED=false`) and not routed to the backend.
 - TLS certificates are stored persistently in the `caddy_data` Docker named volume.
-- Caddy automatically forwards `X-Forwarded-Proto`, `X-Forwarded-For`, and `Host`, and the backend runs with `SERVER_FORWARD_HEADERS_STRATEGY=native` (Tomcat `RemoteIpValve`, trusting only internal Docker RFC 1918 proxy IPs) so OAuth redirect URIs use `https://` and per-IP rate limiters see real client IPs.
+- Caddy forwards `X-Forwarded-Proto`, `X-Forwarded-For`, and `Host`, and the backend runs with `SERVER_FORWARD_HEADERS_STRATEGY=native` (Tomcat `RemoteIpValve`, trusting only internal Docker RFC 1918 proxy IPs) so OAuth redirect URIs use `https://` and per-IP rate limiters see real client IPs.
 
 ---
 
@@ -285,12 +326,13 @@ Fix any reported `ERROR` before proceeding.
 If you are migrating existing data from the shared Neon database into the EC2 Docker PostgreSQL container, **stop here and follow [docs/DATABASE_MIGRATION.md](./DATABASE_MIGRATION.md) BEFORE starting the `backend` container for the first time.**
 
 Summary of safe order when migrating:
-1. Start **only** `postgres` and `rabbitmq`.
-2. Restore the Neon dump into Docker `postgres` and verify exact row counts.
-3. Start `backend` (Flyway validates `public.flyway_schema_history` cleanly against the restored schema).
-4. Start `frontend` and `caddy`.
+1. Freeze writes across all existing backends and drain active RabbitMQ queues.
+2. Start **only** `postgres` and `rabbitmq` (this creates the non-superuser `DB_APP_USER` role automatically).
+3. Atomically restore the Neon dump into Docker `postgres` owned by `DB_APP_USER` (`pg_restore --single-transaction --exit-on-error --no-owner --no-privileges --role="$DB_APP_USER"`) and verify exact row counts.
+4. Start `backend` (Flyway validates `public.flyway_schema_history` cleanly as `DB_APP_USER`).
+5. Start `frontend` and `caddy`, run controlled-access acceptance tests, then open public access.
 
-For a **brand-new empty database** (no Neon migration), you can start the full stack directly in Section 13.
+For a **brand-new empty database** (no Neon migration), you can start the full stack directly in Section 12.
 
 ---
 
@@ -300,7 +342,7 @@ For a **brand-new empty database** (no Neon migration), you can start the full s
 
 1. Open [Google Cloud Console](https://console.cloud.google.com) → select the SwiftDrop project.
 2. Go to **APIs & Services** → **Credentials** (or **Google Auth Platform** → **Clients**).
-3. Create a new **OAuth client ID** of type **Web application** (recommended: separate production client from local dev, or add the production URI to the existing client):
+3. Create a new **OAuth client ID** of type **Web application** (recommended: separate production client from local dev):
    - **Name**: `SwiftDrop Production`
    - **Authorized JavaScript origins**: `https://<YOUR_DOMAIN>`
    - **Authorized redirect URIs** (must match character-for-character, no trailing slash):
@@ -357,7 +399,7 @@ For a **brand-new empty database** (no Neon migration), you can start the full s
    GEMINI_MODEL=gemini-3.5-flash
    ASSISTANT_MESSAGES_PER_MINUTE=20
    ```
-3. If Gemini is temporarily unreachable or rate-limited, SwiftDrop automatically falls back to its built-in deterministic rules provider. You can verify which provider answered by checking the `"provider"` field (`"gemini"` vs `"rules"`) in `POST /api/v1/assistant/chat`.
+3. If Gemini is temporarily unreachable or rate-limited, SwiftDrop automatically falls back to its built-in deterministic rules provider. Verify which provider answered by checking the `"provider"` field (`"gemini"` vs `"rules"`) in `POST /api/v1/assistant/chat`.
 
 ---
 
@@ -371,7 +413,6 @@ From `/opt/swiftdrop/swiftdrop-deploy`:
 ```bash
 cd /opt/swiftdrop/swiftdrop-deploy
 ./scripts/validate-prod-env.sh .env.production
-docker compose --env-file .env.production -f docker-compose.prod.yml config --quiet
 ```
 
 ### Build and start (fresh DB, or after completing Section 10 Neon restore)
@@ -397,7 +438,7 @@ Look for:
 
 ---
 
-## 13. Health Verification and End-to-End Smoke Tests
+## 13. Health Verification, Least-Privilege Check & End-to-End Smoke Tests
 
 ### Verify only ports 80 and 443 are published
 
@@ -408,6 +449,26 @@ sudo ss -tulpn | grep -E ':(80|443|5432|5672|15672|8080|3000|8025|8081)\b'
 ```
 
 Expected: Only ports `80` and `443` appear bound to public interfaces (`0.0.0.0` / `::`).
+
+### Verify least-privilege PostgreSQL role and resource usage
+
+**`[Ubuntu EC2]`**
+```bash
+cd /opt/swiftdrop/swiftdrop-deploy
+PG_ADMIN=$(./scripts/read-env-var.sh .env.production POSTGRES_USER)
+PG_DB=$(./scripts/read-env-var.sh .env.production POSTGRES_DB)
+APP_USER=$(./scripts/read-env-var.sh .env.production DB_APP_USER)
+
+docker compose --env-file .env.production -f docker-compose.prod.yml exec -T postgres \
+  psql -v ON_ERROR_STOP=1 -U "$PG_ADMIN" -d "$PG_DB" -c \
+  "SELECT rolname, rolsuper, rolcreatedb, rolcreaterole, rolbypassrls FROM pg_roles WHERE rolname IN ('$PG_ADMIN', '$APP_USER') ORDER BY rolname;"
+
+# Check container memory and disk usage
+docker stats --no-stream
+df -h /
+```
+
+Expected: `$APP_USER` has `rolsuper=f`, `rolcreatedb=f`, `rolcreaterole=f`, `rolbypassrls=f`.
 
 ### Verify HTTPS health, API, and frontend
 
@@ -435,7 +496,7 @@ curl -sSI https://<YOUR_DOMAIN>/oauth2/authorization/google | grep -i '^location
 **`[Ubuntu EC2]`**
 ```bash
 docker compose --env-file .env.production -f docker-compose.prod.yml exec rabbitmq \
-  rabbitmqctl list_queues name messages consumers durable
+  rabbitmqctl list_queues name messages_ready messages_unacknowledged consumers durable
 ```
 
 Expected: `dispatch.q`, `notifications.q`, `webhooks.q`, `notifications.dlq`, and an auto-named tracking queue exist, with active consumers on `dispatch.q`, `notifications.q`, `webhooks.q`, and the tracking queue.
@@ -455,39 +516,59 @@ Expected: `dispatch.q`, `notifications.q`, `webhooks.q`, `notifications.dlq`, an
 
 ## 14. Automated Database Backups and Recovery
 
+> Never use `source .env.production` or `. ./.env.production` in Bash scripts; always read individual keys safely via `./scripts/read-env-var.sh`.
+
 ### Manual backup
 
 **`[Ubuntu EC2]`**
 ```bash
+set -euo pipefail
 mkdir -p /opt/swiftdrop/backups
 chmod 700 /opt/swiftdrop/backups
 
 cd /opt/swiftdrop/swiftdrop-deploy
-set -a; . ./.env.production; set +a
+PG_ADMIN=$(./scripts/read-env-var.sh .env.production POSTGRES_USER)
+PG_DB=$(./scripts/read-env-var.sh .env.production POSTGRES_DB)
 
 BACKUP_FILE="/opt/swiftdrop/backups/swiftdrop_$(date -u +%Y%m%dT%H%M%SZ).dump"
 docker compose --env-file .env.production -f docker-compose.prod.yml exec -T postgres \
-  pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc --no-owner --no-privileges \
+  pg_dump -U "$PG_ADMIN" -d "$PG_DB" -Fc --no-owner --no-privileges \
   > "$BACKUP_FILE"
 chmod 600 "$BACKUP_FILE"
+sha256sum "$BACKUP_FILE" > "${BACKUP_FILE}.sha256"
 ls -lh "$BACKUP_FILE"
 ```
 
-### Daily automated backup via cron (keeps last 14 days)
+### Daily automated backup via cron (keeps last 14 days on 40 GiB volume)
 
 **`[Ubuntu EC2]`**
 ```bash
 cat <<'EOF' > /opt/swiftdrop/backups/backup.sh
 #!/usr/bin/env bash
 set -euo pipefail
-cd /opt/swiftdrop/swiftdrop-deploy
-set -a; . ./.env.production; set +a
+DEPLOY_DIR="/opt/swiftdrop/swiftdrop-deploy"
+BACKUP_DIR="/opt/swiftdrop/backups"
+ENV_FILE="${DEPLOY_DIR}/.env.production"
+
+PG_ADMIN=$("${DEPLOY_DIR}/scripts/read-env-var.sh" "$ENV_FILE" POSTGRES_USER)
+PG_DB=$("${DEPLOY_DIR}/scripts/read-env-var.sh" "$ENV_FILE" POSTGRES_DB)
+
 TS=$(date -u +%Y%m%dT%H%M%SZ)
-OUT="/opt/swiftdrop/backups/swiftdrop_${TS}.dump"
-docker compose --env-file .env.production -f docker-compose.prod.yml exec -T postgres \
-  pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc --no-owner --no-privileges > "$OUT"
+OUT="${BACKUP_DIR}/swiftdrop_${TS}.dump"
+
+cd "$DEPLOY_DIR"
+docker compose --env-file "$ENV_FILE" -f docker-compose.prod.yml exec -T postgres \
+  pg_dump -U "$PG_ADMIN" -d "$PG_DB" -Fc --no-owner --no-privileges > "$OUT"
 chmod 600 "$OUT"
-find /opt/swiftdrop/backups -name 'swiftdrop_*.dump' -mtime +14 -delete
+sha256sum "$OUT" > "${OUT}.sha256"
+
+# Verify archive table of contents is readable
+docker compose --env-file "$ENV_FILE" -f docker-compose.prod.yml exec -T postgres \
+  pg_restore --list < "$OUT" >/dev/null
+
+# Retain last 14 days of local backups
+find "$BACKUP_DIR" -name 'swiftdrop_*.dump' -mtime +14 -delete
+find "$BACKUP_DIR" -name 'swiftdrop_*.dump.sha256' -mtime +14 -delete
 EOF
 chmod 700 /opt/swiftdrop/backups/backup.sh
 
@@ -495,24 +576,44 @@ chmod 700 /opt/swiftdrop/backups/backup.sh
 (crontab -l 2>/dev/null; echo "30 2 * * * /opt/swiftdrop/backups/backup.sh >> /opt/swiftdrop/backups/backup.log 2>&1") | crontab -
 ```
 
-Consider also syncing `/opt/swiftdrop/backups/` to an encrypted private S3 bucket using `aws s3 sync` with an EC2 IAM Instance Profile.
+Consider also syncing `/opt/swiftdrop/backups/` to an encrypted private S3 bucket in `ap-south-1` using an EC2 IAM Instance Profile.
 
-### Restore from a backup
+### Atomic restore from a backup
 
 **`[Ubuntu EC2]`**
 ```bash
+set -euo pipefail
 cd /opt/swiftdrop/swiftdrop-deploy
-set -a; . ./.env.production; set +a
+PG_ADMIN=$(./scripts/read-env-var.sh .env.production POSTGRES_USER)
+PG_DB=$(./scripts/read-env-var.sh .env.production POSTGRES_DB)
+APP_USER=$(./scripts/read-env-var.sh .env.production DB_APP_USER)
+BACKUP_FILE="/opt/swiftdrop/backups/<BACKUP_FILENAME>.dump"
 
-# Stop app containers first so no writes occur during restore
+# 1. Verify archive checksum and structure before stopping services
+sha256sum -c "${BACKUP_FILE}.sha256"
+docker compose --env-file .env.production -f docker-compose.prod.yml exec -T postgres \
+  pg_restore --list < "$BACKUP_FILE" >/dev/null
+
+# 2. Stop app containers so no writes occur during restore
 docker compose --env-file .env.production -f docker-compose.prod.yml stop caddy frontend backend
 
-# Restore into a fresh database (or target database)
-docker compose --env-file .env.production -f docker-compose.prod.yml exec -T postgres \
-  pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --clean --if-exists --no-owner --no-privileges --exit-on-error \
-  < /opt/swiftdrop/backups/<BACKUP_FILENAME>.dump
+# 3. Take a pre-restore safety snapshot of the current DB before replacing it
+/opt/swiftdrop/backups/backup.sh
 
-# Restart application stack
+# 4. Atomic restore inside a single transaction owned by DB_APP_USER
+docker compose --env-file .env.production -f docker-compose.prod.yml exec -T postgres \
+  pg_restore -U "$PG_ADMIN" -d "$PG_DB" \
+    --single-transaction \
+    --clean --if-exists \
+    --no-owner --no-privileges \
+    --role="$APP_USER" \
+    --exit-on-error \
+  < "$BACKUP_FILE"
+
+docker compose --env-file .env.production -f docker-compose.prod.yml exec -T postgres \
+  psql -v ON_ERROR_STOP=1 -U "$PG_ADMIN" -d "$PG_DB" -c "ANALYZE;"
+
+# 5. Restart application stack
 docker compose --env-file .env.production -f docker-compose.prod.yml up -d
 ```
 
@@ -541,6 +642,8 @@ curl -fsS https://<YOUR_DOMAIN>/actuator/health
 
 **`[Ubuntu EC2]`**
 ```bash
+set -euo pipefail
+
 # 1. Always take a database backup first
 /opt/swiftdrop/backups/backup.sh
 
@@ -559,9 +662,10 @@ cd /opt/swiftdrop/swiftdrop-deploy
 ./scripts/validate-prod-env.sh .env.production
 docker compose --env-file .env.production -f docker-compose.prod.yml up -d --build
 
-# 5. Verify health
+# 5. Verify health and reclaim unused build layers periodically
 docker compose --env-file .env.production -f docker-compose.prod.yml ps
 curl -fsS https://<YOUR_DOMAIN>/actuator/health
+docker image prune -f
 ```
 
 ### Rolling back
@@ -572,7 +676,7 @@ curl -fsS https://<YOUR_DOMAIN>/actuator/health
   docker compose --env-file .env.production -f docker-compose.prod.yml up -d --build
   ```
 - **Rollback when a new Flyway migration already ran:**
-  Never delete rows from `flyway_schema_history` manually. Instead, stop `caddy`, `frontend`, and `backend`, restore the pre-deployment `.dump` backup from Step 1 (Section 14), checkout the previous commit SHAs, and start the stack again.
+  Never delete rows from `flyway_schema_history` manually. Take a backup of any post-deploy writes first, then follow the atomic restore procedure in Section 14 using the pre-deployment `.dump` backup from Step 1, checkout the previous commit SHAs, and start the stack again.
 
 ---
 
@@ -580,7 +684,9 @@ curl -fsS https://<YOUR_DOMAIN>/actuator/health
 
 | Symptom | Likely Cause | Fix |
 |---|---|---|
-| `docker compose` exits immediately with `... must be set in .env.production` | Missing mandatory variable or forgot `--env-file .env.production` | Always pass `--env-file .env.production` and run `./scripts/validate-prod-env.sh .env.production`. |
+| `docker compose` exits immediately with `... must be set in .env.production` | Missing mandatory variable (including `DB_APP_USER`/`DB_APP_PASSWORD`) or forgot `--env-file .env.production` | Always pass `--env-file .env.production` and run `./scripts/validate-prod-env.sh .env.production`. |
+| `permission denied for schema/table` in backend logs | Backend connecting as `DB_APP_USER` on a database restored without `--role="$DB_APP_USER"` | Restore with `--role="$DB_APP_USER"` per `docs/DATABASE_MIGRATION.md`, or reassign ownership as `POSTGRES_USER`. |
+| `bash: ...: No such file or directory` when running shell commands with `.env.production` | Sourcing `.env.production` directly in Bash when `MAIL_FROM` has spaces/`< >` | Never use `source`/`.` on `.env.production`; always use `./scripts/read-env-var.sh`. |
 | Caddy fails to issue TLS certificate | DNS `A` record not pointing to `<EC2_PUBLIC_IP>`, or AWS Security Group / UFW blocking port 80/443 | Verify `Resolve-DnsName <YOUR_DOMAIN>`, check port 80/443 rules, inspect `docker compose --env-file .env.production -f docker-compose.prod.yml logs caddy`. |
 | Google OAuth returns `Error 400: redirect_uri_mismatch` | Google Cloud Console redirect URI does not match `https://<YOUR_DOMAIN>/login/oauth2/code/google` | Update Authorized Redirect URI in Google Cloud Console; confirm `SERVER_FORWARD_HEADERS_STRATEGY=native` is set in `docker-compose.prod.yml`. |
 | Users logged out immediately after login | `COOKIE_SECURE=true` accessed over plain HTTP, or `FRONTEND_URL` mismatch | Access exclusively via `https://<YOUR_DOMAIN>` matching `FRONTEND_URL` (no trailing slash). |
@@ -589,4 +695,4 @@ curl -fsS https://<YOUR_DOMAIN>/actuator/health
 | Flyway fails at startup with missing/future migration error | Database schema does not match backend JAR's migrations | Verify you checked out the exact intended `swiftdrop-backend` commit and restored the right Neon dump. Never disable validation or run `flyway repair` blindly. |
 | Parcel webhooks / live tracking / pickup queue / parcel emails don't update | One of the worker flags was turned off | Confirm `SWIFTDROP_OUTBOX_RELAY_ENABLED=true`, `SWIFTDROP_NOTIFICATIONS_CONSUMER_ENABLED=true`, `SWIFTDROP_NOTIFICATIONS_EMAIL_WORKER_ENABLED=true`, and `SWIFTDROP_WEBHOOKS_DISPATCHER_ENABLED=true`. |
 | AI assistant always returns plain rules replies | `GEMINI_API_KEY` empty/invalid or Gemini quota hit | Check `backend` logs for `Gemini answered HTTP ...`; verify `ASSISTANT_PROVIDER=gemini` and `GEMINI_API_KEY`. |
-| Build runs out of memory (exit code 137) | Instance RAM too small (< 4 GB) or no swap | Use `t3.medium` (4 GB RAM) and ensure the 2 GB swap file from Section 4 is active (`free -h`). |
+| Disk usage exceeds 80% on 40 GiB EBS | Accumulated old Docker build cache or unpruned backups | Check `df -h`, `docker system df`, run `docker image prune -f`, and verify the 14-day backup retention cron is active. |

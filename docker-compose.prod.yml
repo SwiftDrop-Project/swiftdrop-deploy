@@ -1,11 +1,19 @@
 # SwiftDrop - Production Docker Compose stack for single-host AWS EC2 deployment.
 #
+# Target host: AWS EC2 m7i-flex.large (2 vCPU, 8 GiB RAM, 40 GiB encrypted gp3 EBS, Ubuntu 24.04 LTS).
 # Services: PostgreSQL 17, RabbitMQ 4, Spring Boot backend, Next.js frontend, Caddy 2 HTTPS proxy.
 # Only Caddy publishes public HTTP/HTTPS ports (80 and 443). All internal services communicate
 # exclusively over the private Docker bridge network using Docker DNS service names.
 #
+# Least-privilege database access:
+#   - POSTGRES_USER / POSTGRES_PASSWORD: PostgreSQL superuser used ONLY inside the postgres
+#     container for initialization, backups (pg_dump), and atomic restores (pg_restore).
+#   - DB_APP_USER / DB_APP_PASSWORD: Non-superuser role created on first DB boot by
+#     postgres/init/01-create-app-user.sh and used exclusively by the backend container.
+#
 # Usage (from swiftdrop-deploy/):
 #   cp .env.production.example .env.production
+#   chmod 600 .env.production
 #   # Edit .env.production with real secrets and domain values
 #   ./scripts/validate-prod-env.sh .env.production
 #   docker compose --env-file .env.production -f docker-compose.prod.yml up -d --build
@@ -28,8 +36,12 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB must be set in .env.production}
       POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER must be set in .env.production}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env.production}
+      # Used only by /docker-entrypoint-initdb.d/01-create-app-user.sh on first database init
+      DB_APP_USER: ${DB_APP_USER:?DB_APP_USER must be set in .env.production (non-superuser role)}
+      DB_APP_PASSWORD: ${DB_APP_PASSWORD:?DB_APP_PASSWORD must be set in .env.production}
     volumes:
       - postgres_data:/var/lib/postgresql/data
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro
     networks:
       - swiftdrop-internal
     healthcheck:
@@ -66,8 +78,9 @@ services:
     restart: unless-stopped
     logging: *default-logging
     environment:
-      # JVM memory ceiling for single EC2 instance stability
-      JAVA_TOOL_OPTIONS: ${JAVA_TOOL_OPTIONS:--XX:MaxRAMPercentage=75.0}
+      # Justified JVM heap ceiling for 8 GiB m7i-flex.large host, leaving headroom for
+      # PostgreSQL, RabbitMQ, Next.js, Caddy, and Ubuntu OS/filesystem cache.
+      JAVA_TOOL_OPTIONS: ${JAVA_TOOL_OPTIONS:--Xms512m -Xmx2048m -XX:MaxMetaspaceSize=384m}
 
       # Reverse proxy & production hardening
       SERVER_FORWARD_HEADERS_STRATEGY: native
@@ -76,10 +89,10 @@ services:
       # Avoid opening an SMTP connection on every 15s Docker health probe (prevents Gmail throttling and false-down health)
       MANAGEMENT_HEALTH_MAIL_ENABLED: ${MANAGEMENT_HEALTH_MAIL_ENABLED:-false}
 
-      # Database (Docker PostgreSQL via internal service DNS)
+      # Database (least-privilege non-superuser role over internal service DNS)
       DB_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB:?POSTGRES_DB must be set in .env.production}
-      DB_USER: ${POSTGRES_USER:?POSTGRES_USER must be set in .env.production}
-      DB_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env.production}
+      DB_USER: ${DB_APP_USER:?DB_APP_USER must be set in .env.production}
+      DB_PASSWORD: ${DB_APP_PASSWORD:?DB_APP_PASSWORD must be set in .env.production}
       SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE: ${DB_POOL_MAX_SIZE:-10}
       SPRING_DATASOURCE_HIKARI_MINIMUM_IDLE: ${DB_POOL_MIN_IDLE:-2}
       # Fail loudly on missing/future Flyway migrations in production (overrides shared-dev application.yml)
